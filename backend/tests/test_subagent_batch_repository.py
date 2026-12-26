@@ -317,6 +317,44 @@ async def test_manual_retry_adds_to_the_failed_attempts_token_usage(tmp_path) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("detailed", [0, 200])
+async def test_manual_retry_preserves_legacy_usage_date_and_model(batch_repository, detailed):
+    repo = batch_repository
+    await _create(repo, count=1, max_attempts=1)
+    now = datetime.now(UTC)
+    spent = now - timedelta(days=3)
+    item = await _fail_first_item(repo, spent)
+    # Older items have totals, but only later attempts have individual records.
+    usage = {"input_tokens": 700, "total_tokens": 700}
+    if detailed:
+        usage["attempts"] = [{"at": spent.isoformat(), "by_model": {"other": {"input_tokens": detailed, "total_tokens": detailed}}}]
+    async with repo._sf() as session:
+        row = await session.get(SubagentBatchItemRow, item["id"])
+        row.token_usage = usage
+        row.model_name = "legacy"
+        await session.commit()
+
+    since = now - timedelta(days=1)
+    original = await repo.list_item_token_usage(user_id="user-1")
+    assert {entry["model_name"]: entry["total_tokens"] for entry in original} == ({"other": 200, "legacy": 500} if detailed else {"legacy": 700})
+    assert all(entry["at"] == spent for entry in original)
+    for owner, succeeded in (("retry-1", False), ("retry-2", True)):
+        pending = await repo.retry_item("batch-1", item["id"], user_id="user-1")
+        assert pending["token_usage"] == usage
+        assert await repo.list_item_token_usage(user_id="user-1", updated_since=since) == []
+        [claimed] = await repo.claim_items(now=now, lease_owner=owner, lease_seconds=60, limit=1)
+        await _finalize(repo, claimed["id"], owner, succeeded=succeeded, token_usage={"input_tokens": 300, "total_tokens": 300} if succeeded else None, at=now)
+
+    [recent] = await repo.list_item_token_usage(user_id="user-1", updated_since=since)
+    assert (recent["model_name"], recent["total_tokens"]) == ("model-a", 300)
+    history = await repo.list_item_token_usage(user_id="user-1")
+    assert [entry for entry in history if entry["at"] < since] == original
+    [exported] = await repo.list_export_page("batch-1", user_id="user-1", thread_id="thread-1", after_position=None, limit=1)
+    assert set(exported["token_usage"]) == {*usage, "attempts"}
+    assert exported["token_usage"]["attempts"][:-1] == usage.get("attempts", [])
+
+
+@pytest.mark.asyncio
 async def test_item_token_usage_lists_items_with_usage_by_owner_thread_and_time(tmp_path) -> None:
     repo = await _repo(tmp_path)
     await _create(repo, count=2, max_live=2, max_running=2)

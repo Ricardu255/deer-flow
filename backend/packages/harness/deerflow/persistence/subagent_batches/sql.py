@@ -70,6 +70,7 @@ _ITEM_PUBLIC_FIELDS = (
     "updated_at",
 )
 _MISSING_USAGE = "_missing_usage"
+_LEGACY_ORIGIN = "_legacy_origin"
 _ITEM_TIMESTAMP_FIELDS = ("started_at", "dispatch_started_at", "completed_at", "created_at", "updated_at")
 
 # A provider outage is a property of the shared endpoint, not of the item that
@@ -195,26 +196,25 @@ def _accumulate_token_usage(
     return total
 
 
+def _usage_time(value: Any, fallback_at: datetime | None) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(str(value))
+    except ValueError:
+        at = fallback_at
+    if at is not None and at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    return at
+
+
 def _attempt_models(attempts: Any, fallback_at: datetime | None) -> Iterator[tuple[datetime | None, dict[str, Any]]]:
     for attempt in attempts if isinstance(attempts, list) else []:
         if not isinstance(attempt, dict) or not isinstance(attempt.get("by_model"), dict):
             continue
-        try:
-            at = datetime.fromisoformat(str(attempt.get("at")))
-        except ValueError:
-            at = fallback_at
-        if at is not None and at.tzinfo is None:
-            at = at.replace(tzinfo=UTC)
-        yield at, attempt["by_model"]
+        yield _usage_time(attempt.get("at"), fallback_at), attempt["by_model"]
 
 
-def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fallback_at: datetime | None, *, include_missing: bool = False) -> list[dict[str, Any]]:
-    """Split one item's stored usage into (time, model) entries for the usage views.
-
-    Attempts recorded with their time and models come first. Whatever the
-    top-level totals hold beyond them (usage stored before attempts were
-    recorded) is one entry at the item's model and ``fallback_at``.
-    """
+def _split_usage(model_name: str | None, token_usage: dict[str, Any], fallback_at: datetime | None) -> tuple[list[dict[str, Any]], dict[str, int] | None]:
+    """Separate recorded attempts from older tokens included only in the totals."""
     entries: list[dict[str, Any]] = []
     for at, by_model in _attempt_models(token_usage.get("attempts"), fallback_at):
         for model, usage in by_model.items():
@@ -222,7 +222,19 @@ def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fal
                 entries.append({"model_name": model or model_name, "at": at, **{key: _usage_count(usage.get(key)) for key in _USAGE_COUNTERS}})
     rest = {key: _usage_count(token_usage.get(key)) - sum(entry[key] for entry in entries) for key in _USAGE_COUNTERS}
     if any(rest[key] > 0 for key in ("input_tokens", "output_tokens", "total_tokens")):
-        entries.append({"model_name": model_name, "at": fallback_at, **{key: max(value, 0) for key, value in rest.items()}})
+        return entries, {key: max(value, 0) for key, value in rest.items()}
+    return entries, None
+
+
+def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fallback_at: datetime | None, *, include_missing: bool = False) -> list[dict[str, Any]]:
+    """Split one item's stored usage into (time, model) entries for the usage views."""
+    entries, rest = _split_usage(model_name, token_usage, fallback_at)
+    if rest:
+        origin = token_usage.get(_LEGACY_ORIGIN)
+        at, model = fallback_at, model_name
+        if isinstance(origin, dict) and (origin.get("model_name") is None or isinstance(origin["model_name"], str)):
+            at, model = _usage_time(origin.get("at"), fallback_at), origin.get("model_name", model_name)
+        entries.append({"model_name": model, "at": at, **rest})
     if include_missing:
         for at, by_model in _attempt_models(token_usage.get(_MISSING_USAGE), fallback_at):
             for model, value in by_model.items():
@@ -272,8 +284,8 @@ class SubagentBatchRepository:
     def _item_dict(row: SubagentBatchItemRow, *, include_result: bool = False) -> dict[str, Any]:
         data = {key: getattr(row, key) for key in _ITEM_PUBLIC_FIELDS}
         usage = row.token_usage
-        if isinstance(usage, dict) and _MISSING_USAGE in usage:
-            data["token_usage"] = {k: v for k, v in usage.items() if k != _MISSING_USAGE} or None
+        if isinstance(usage, dict) and (_MISSING_USAGE in usage or _LEGACY_ORIGIN in usage):
+            data["token_usage"] = {k: v for k, v in usage.items() if k not in (_MISSING_USAGE, _LEGACY_ORIGIN)} or None
         data["acceptance_verdict"] = validate_acceptance_verdict(row.acceptance_verdict)
         if include_result:
             data["result"] = row.result
@@ -499,7 +511,8 @@ class SubagentBatchRepository:
         ``at`` (when that attempt's usage was written) and its input, output,
         total and cache-read tokens. Usage stored before attempts were recorded
         is one entry at the item's model, dated ``completed_at`` else
-        ``updated_at``. ``updated_since`` keeps entries written at or after it.
+        ``updated_at``, preserved across manual retries. ``updated_since``
+        keeps entries written at or after it.
         ``user_id=None`` means no owner filter (the caller decides who may see
         all users).
         """
@@ -1366,6 +1379,15 @@ class SubagentBatchRepository:
             item = await session.get(SubagentBatchItemRow, item_id, with_for_update=True)
             if item is None or item.batch_id != batch_id or item.status != "failed":
                 return None
+            # A retry clears completed_at and a later result can replace model_name.
+            # Preserve the fallback once, without inventing a measured attempt.
+            usage = item.token_usage
+            usage_update = {}
+            if isinstance(usage, dict) and _LEGACY_ORIGIN not in usage:
+                at = item.completed_at or item.updated_at
+                _, rest = _split_usage(item.model_name, usage, at)
+                if rest:
+                    usage_update["token_usage"] = {**usage, _LEGACY_ORIGIN: {"at": coerce_iso(at), "model_name": item.model_name}}
             # SQLite ignores FOR UPDATE. Advance the generation with the reset
             # so a stale read stays stale even if the next attempt fails again.
             generation = item.retry_generation
@@ -1394,6 +1416,7 @@ class SubagentBatchRepository:
                     not_before=None,
                     provider_retries=0,
                     updated_at=now,
+                    **usage_update,
                 )
                 .execution_options(synchronize_session=False)
             )
